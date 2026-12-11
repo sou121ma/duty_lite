@@ -1,0 +1,207 @@
+name: Android Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: "Release version tag (e.g. v1.1)"
+        required: false
+        default: "v1.1"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Duty Lite APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION_TAG: ${{ inputs.version_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_VERSION_TAG:-v1.1}"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]]; then
+            echo "::error::Invalid version tag '$TAG'. Expected format like v1.1."
+            exit 1
+          fi
+
+          VERSION_NUMBER="${TAG#v}"
+          APK_NAME="Duty-Lite-${TAG}.apk"
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_number=${VERSION_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG} (APK: ${APK_NAME})"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure release signing keystore
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="${RUNNER_TEMP}/duty-lite-upload-key.jks"
+
+          if [[ -n "${KEYSTORE_BASE64}" && -n "${SECRET_STORE_PASSWORD}" && -n "${SECRET_KEY_PASSWORD}" ]]; then
+            echo "Using signing keystore from GitHub repository secrets."
+            echo "${KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+            STORE_PASS="${SECRET_STORE_PASSWORD}"
+            KEY_PASS="${SECRET_KEY_PASSWORD}"
+          else
+            echo "No release keystore secrets configured; generating an ephemeral release signing keystore."
+            EPHEMERAL_PASS="$(openssl rand -hex 24)"
+            echo "::add-mask::${EPHEMERAL_PASS}"
+            keytool -genkeypair \
+              -v \
+              -keystore "${KEYSTORE_FILE}" \
+              -storetype PKCS12 \
+              -alias upload \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "${EPHEMERAL_PASS}" \
+              -keypass "${EPHEMERAL_PASS}" \
+              -dname "CN=Duty Lite, OU=Android, O=Duty Lite, L=Unknown, S=Unknown, C=US"
+            STORE_PASS="${EPHEMERAL_PASS}"
+            KEY_PASS="${EPHEMERAL_PASS}"
+          fi
+
+          echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+          echo "STORE_PASSWORD=${STORE_PASS}" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=${KEY_PASS}" >> "$GITHUB_ENV"
+
+      - name: Ensure Gradle wrapper is executable
+        shell: bash
+        run: chmod +x ./gradlew
+
+      - name: Run unit tests
+        shell: bash
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Build release APK
+        shell: bash
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Verify and rename release APK
+        id: package
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          APK_NAME: ${{ steps.version.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          SOURCE_APK="app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "${SOURCE_APK}" ]]; then
+            echo "::error::Expected release APK not found at ${SOURCE_APK}."
+            ls -la app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+
+          mkdir -p release-artifacts
+          TARGET_APK="release-artifacts/${APK_NAME}"
+          cp "${SOURCE_APK}" "${TARGET_APK}"
+
+          APK_SIZE_BYTES=$(stat -c%s "${TARGET_APK}")
+          APK_SIZE_MB=$(awk "BEGIN {printf \"%.2f\", ${APK_SIZE_BYTES}/1048576}")
+          APK_SHA256=$(sha256sum "${TARGET_APK}" | awk '{print $1}')
+
+          echo "apk_path=${TARGET_APK}" >> "$GITHUB_OUTPUT"
+          echo "apk_size_mb=${APK_SIZE_MB}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Duty Lite ${RELEASE_TAG} Release Build"
+            echo "- **APK:** \`${APK_NAME}\`"
+            echo "- **Size:** ${APK_SIZE_MB} MB"
+            echo "- **SHA-256:** \`${APK_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Duty-Lite-${{ steps.version.outputs.tag }}
+          path: ${{ steps.package.outputs.apk_path }}
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NUMBER: ${{ steps.version.outputs.version_number }}
+          APK_PATH: ${{ steps.package.outputs.apk_path }}
+          APK_NAME: ${{ steps.version.outputs.apk_name }}
+          APK_SIZE_MB: ${{ steps.package.outputs.apk_size_mb }}
+          APK_SHA256: ${{ steps.package.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+
+          cat <<EOF > release-notes.md
+          ## Duty Lite ${TAG} (Version ${VERSION_NUMBER})
+
+          Lightweight standalone Android WebView application for Duty Lite.
+
+          ### Highlights
+          - Full-screen edge-to-edge WebView experience with immersive system bars
+          - Android Back button history navigation and state preservation across orientation changes
+          - Offline connection detection screen with one-tap Retry
+          - Support for JavaScript, DOM storage, cookies, file uploads, and file downloads
+          - Shrunk and optimized release APK (${APK_SIZE_MB} MB)
+
+          ### Checksum
+          - \`${APK_NAME}\` SHA-256: \`${APK_SHA256}\`
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists. Updating notes and uploading ${APK_NAME}."
+            gh release edit "${TAG}" \
+              --title "Duty Lite ${TAG}" \
+              --notes-file release-notes.md
+            gh release upload "${TAG}" "${APK_PATH}" --clobber
+          else
+            echo "Creating GitHub Release ${TAG} with ${APK_NAME}."
+            gh release create "${TAG}" "${APK_PATH}" \
+              --title "Duty Lite ${TAG}" \
+              --notes-file release-notes.md \
+              --target "${GITHUB_SHA}"
+          fi
+
+      - name: Report workflow failure
+        if: failure()
+        shell: bash
+        run: |
+          echo "::error::Duty Lite Android release workflow failed. Inspect the failed step logs above for Gradle or GitHub Release diagnostics."
+          {
+            echo "## Build Failed"
+            echo "The Duty Lite Android release pipeline encountered an error. Review the failed job step logs for stack traces and error details."
+          } >> "$GITHUB_STEP_SUMMARY"

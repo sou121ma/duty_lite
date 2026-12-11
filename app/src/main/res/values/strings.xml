@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Duty Lite</string>
+    <string name="error_no_internet_title">Unable to Connect</string>
+    <string name="error_no_internet_message">Duty Lite could not load the page. Check your internet connection and try again.</string>
+    <string name="action_retry">Retry</string>
+    <string name="cd_offline_indicator">No internet connection</string>
+    <string name="cd_retry_connection">Retry loading Duty Lite</string>
+    <string name="download_started">Downloading file…</string>
+    <string name="download_failed">Unable to start download.</string>
+    <string name="external_link_unavailable">No app available to open this link.</string>
+</resources>

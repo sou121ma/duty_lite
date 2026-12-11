@@ -1,0 +1,6 @@
+{
+  "name": "Duty Lite",
+  "description": "Lightweight full-screen Android WebView app for Duty Lite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
