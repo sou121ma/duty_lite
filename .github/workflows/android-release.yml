@@ -57,7 +57,43 @@ jobs:
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "${SDK_ROOT}" ]]; then
+            echo "::error::Android SDK directory not found at ${SDK_ROOT}."
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+
+          SDKMANAGER=""
+          if [[ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+
+          if [[ -z "${SDKMANAGER}" || ! -x "${SDKMANAGER}" ]]; then
+            echo "::error::sdkmanager binary not found under ${SDK_ROOT}/cmdline-tools."
+            exit 1
+          fi
+
+          echo "Using sdkmanager: ${SDKMANAGER}"
+          set +o pipefail
+          yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --install \
+            "platform-tools" \
+            "build-tools;36.0.0" \
+            "platforms;android-36"
+
+          if ! "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --install "platforms;android-36.1"; then
+            echo "::warning::sdkmanager could not pre-install platforms;android-36.1; Gradle will auto-download it during build."
+          fi
 
       - name: Setup Gradle caching
         uses: gradle/actions/setup-gradle@v4
